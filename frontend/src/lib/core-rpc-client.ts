@@ -458,8 +458,8 @@ export function createCoreRpcMethods({ call, subscribe }: RpcTransport, createVe
     moveEmails: (emailIds: string[], targetFolderId: string, partial = false) =>
       call<EmailMove>('emails_move', { emailIds, targetFolderId, partial }),
     undoMove: (batchId: string) => call<void>('emails_undo_move', { batchId }),
-    getVerificationCode: (emailId: string, allowFetch: boolean) =>
-      call<VerificationCodeStatus>('emails_verification_code_status', { emailId, allowFetch }),
+    getVerificationCode: (emailId: string, allowFetch: boolean, signal?: AbortSignal) =>
+      call<VerificationCodeStatus>('emails_verification_code_status', { emailId, allowFetch }, signal),
     onVerificationCodeCopied: (listener: (outcome: VerificationCodeCopyOutcome) => void) =>
       subscribe<VerificationCodeCopyOutcome>(HOST_EVENTS.verificationCodeCopied, listener),
     onVerificationCodeChanged: (listener: (change: { emailIds: string[] }) => void) =>

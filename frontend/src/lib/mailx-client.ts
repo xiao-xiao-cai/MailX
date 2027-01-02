@@ -587,7 +587,7 @@ export interface MailxClient {
   /** Takes a move back before it reaches the server; `alreadyMoving` after. */
   undoMove(batchId: string): Promise<void>
   /** Shared local recognition; only explicit bounded candidate reads may fetch. */
-  getVerificationCode(emailId: string, allowFetch: boolean): Promise<VerificationCodeStatus>
+  getVerificationCode(emailId: string, allowFetch: boolean, signal?: AbortSignal): Promise<VerificationCodeStatus>
   copyVerificationCode(emailId: string, recognitionId: string): Promise<VerificationCodeCopyOutcome>
   undoVerificationCodeDelete(batchId: string): Promise<void>
   /** Copies performed from system notifications, without exposing code values. */
