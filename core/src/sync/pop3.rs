@@ -590,7 +590,7 @@ async fn sync_maildrop(
 
     let mut rule_tags_changed = false;
     let mut rule_account_ids: Vec<String> = Vec::new();
-    let mut suppressed_notification_ids: HashSet<String> = HashSet::new();
+    let mut checks = crate::events::NotificationChecks::default();
     if state.policy.initial_sync_completed && !stored_ids.is_empty() {
         let rule_effects = {
             let mut service = lock_service(service);
@@ -608,7 +608,7 @@ async fn sync_maildrop(
         };
         rule_tags_changed = rule_effects.tags_changed;
         rule_account_ids = rule_effects.affected.account_ids;
-        suppressed_notification_ids = rule_effects.suppress_notification_ids;
+        checks = rule_effects.notifications;
     }
 
     // Only after this round's new mail is durably stored: `deleteAfterFetch`
@@ -642,7 +642,7 @@ async fn sync_maildrop(
     announce(
         service,
         account_id,
-        &state.folder_id,
+        &state,
         StoredMail {
             baseline: settling_history,
             total: stored_ids.len(),
@@ -653,7 +653,7 @@ async fn sync_maildrop(
         } else {
             arrivals
         },
-        &suppressed_notification_ids,
+        checks,
         events,
     );
     let state_changed_count = u32::try_from(stored_ids.len())
@@ -1167,10 +1167,10 @@ fn settle_first_sync(
 fn announce(
     service: &Arc<Mutex<AccountService>>,
     account_id: &str,
-    folder_id: &str,
+    state: &Pop3State,
     stored: StoredMail,
     arrivals: Vec<NewMailMessage>,
-    suppressed_notification_ids: &HashSet<String>,
+    mut checks: crate::events::NotificationChecks,
     events: &Events,
 ) {
     let log = (stored.total > 0).then(|| events.diagnostics()).flatten();
@@ -1183,12 +1183,7 @@ fn announce(
         let Ok(account_name) = service.display_name(account_id) else {
             return;
         };
-        match service.prepare_inbox_arrivals(
-            account_id,
-            account_name,
-            arrivals,
-            suppressed_notification_ids,
-        ) {
+        match service.prepare_inbox_arrivals(account_id, account_name, arrivals, &mut checks) {
             Ok(mails) => mails,
             Err(_) => return,
         }
@@ -1198,7 +1193,7 @@ fn announce(
             &sink,
             account_id,
             DiagnosticBackend::Pop3,
-            folder_alias(folder_id),
+            folder_alias(&state.folder_id),
             true,
             stored,
             AnnouncedMail::new(arrived, inbox_mail.as_ref(), notification_mail.as_ref()),
@@ -1208,7 +1203,16 @@ fn announce(
         events.on_inbox_arrivals(&inbox_mail);
     }
     if let Some(notification_mail) = notification_mail {
-        events.emit(&CoreEvent::NewMail(notification_mail));
+        // POP3 may notify the host about first-sync history before the
+        // completion marker is written. It never ran incremental rules.
+        checks.incomplete |= !state.policy.initial_sync_completed;
+        events.on_new_mail(
+            notification_mail,
+            crate::events::NewMailEvidence {
+                mailbox_source_id: &state.source_id,
+                checks: &checks,
+            },
+        );
     }
 }
 
@@ -1357,19 +1361,34 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Arrivals(Mutex<Vec<NewMail>>);
+    struct Arrivals {
+        mail: Mutex<Vec<NewMail>>,
+        verified: Mutex<Vec<(String, bool)>>,
+    }
 
     impl EventSink for Arrivals {
         fn emit(&self, event: &CoreEvent) {
             if let CoreEvent::NewMail(mail) = event {
-                self.0.lock().unwrap().push(mail.clone());
+                self.mail.lock().unwrap().push(mail.clone());
             }
+        }
+
+        fn on_new_mail(&self, mail: NewMail, evidence: crate::NewMailEvidence<'_>) {
+            let verified = mail
+                .messages
+                .iter()
+                .all(|m| evidence.is_verified(&m.email_id));
+            self.verified
+                .lock()
+                .unwrap()
+                .push((evidence.mailbox_source_id.to_owned(), verified));
+            self.emit(&CoreEvent::NewMail(mail));
         }
     }
 
     impl Arrivals {
         fn counted(&self) -> usize {
-            self.0
+            self.mail
                 .lock()
                 .unwrap()
                 .iter()
@@ -1378,7 +1397,7 @@ mod tests {
         }
 
         fn mails(&self) -> Vec<NewMail> {
-            self.0.lock().unwrap().clone()
+            self.mail.lock().unwrap().clone()
         }
     }
 
@@ -1582,6 +1601,14 @@ mod tests {
         seen.deliver(message("m3", "Third"));
         assert!(matches!(sync(&harness, &runtime), Round::Synced));
         assert_eq!(unread(&harness), vec!["First", "Second", "Third"]);
+        let source = lock_service(&harness.service)
+            .get(&harness.account_id)
+            .unwrap()
+            .mailbox_source_id;
+        assert_eq!(
+            *harness.arrivals.verified.lock().unwrap(),
+            [(source.clone(), false), (source, true)]
+        );
     }
 
     #[test]
@@ -2176,6 +2203,15 @@ mod tests {
         seen.stop_dropping();
         assert!(matches!(sync(&harness, &runtime), Round::Synced));
         assert_eq!(seen.maildrop_len(), 0);
+        assert!(
+            harness
+                .arrivals
+                .verified
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, verified)| !verified)
+        );
         assert!(matches!(sync(&harness, &runtime), Round::Synced));
         assert_eq!(
             ledger(&harness)[0].state,

@@ -1390,19 +1390,8 @@ impl AccountService {
         uids: &[u32],
         now: chrono::DateTime<chrono::Utc>,
     ) -> crate::storage::rules::IncomingRuleEffects {
-        match self.storage.apply_incoming_rules_to_uids(target, uids, now) {
-            Ok(effects) => effects,
-            Err(err) => {
-                if let Some(sink) = self.storage.diagnostics.get() {
-                    sink(
-                        crate::diagnostics::DiagnosticEvent::MailRuleExecutionFailure {
-                            code: err.code,
-                        },
-                    );
-                }
-                crate::storage::rules::IncomingRuleEffects::default()
-            }
-        }
+        let result = self.storage.apply_incoming_rules_to_uids(target, uids, now);
+        self.incoming_rule_result(result)
     }
 
     pub(crate) fn apply_incoming_rules_to_message_ids(
@@ -1411,10 +1400,17 @@ impl AccountService {
         message_ids: &[String],
         now: chrono::DateTime<chrono::Utc>,
     ) -> crate::storage::rules::IncomingRuleEffects {
-        match self
+        let result = self
             .storage
-            .apply_incoming_rules_to_message_ids(account_id, message_ids, now)
-        {
+            .apply_incoming_rules_to_message_ids(account_id, message_ids, now);
+        self.incoming_rule_result(result)
+    }
+
+    fn incoming_rule_result(
+        &self,
+        result: Result<crate::storage::rules::IncomingRuleEffects, AppError>,
+    ) -> crate::storage::rules::IncomingRuleEffects {
+        match result {
             Ok(effects) => effects,
             Err(err) => {
                 if let Some(sink) = self.storage.diagnostics.get() {
@@ -1424,7 +1420,9 @@ impl AccountService {
                         },
                     );
                 }
-                crate::storage::rules::IncomingRuleEffects::default()
+                let mut effects = crate::storage::rules::IncomingRuleEffects::default();
+                effects.notifications.incomplete = true;
+                effects
             }
         }
     }

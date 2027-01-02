@@ -32,8 +32,7 @@ fn now_iso() -> String {
 /// Side effects collected when automatic or manual incoming rules run.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IncomingRuleEffects {
-    /// Messages whose OS notification must be suppressed (muted, marked read, or trashed).
-    pub suppress_notification_ids: HashSet<String>,
+    pub notifications: crate::events::NotificationChecks,
     /// Accounts whose server write-back worker needs waking (flags, moves, or deletions).
     pub wake_accounts: BTreeSet<String>,
     /// Whether any local tag bindings were added.
@@ -58,6 +57,7 @@ struct RuleCandidateMessage {
     message_id_header: Option<String>,
     from_name: Option<String>,
     from_address: String,
+    addresses_valid: bool,
     to_addresses: Vec<MailAddress>,
     cc_addresses: Vec<MailAddress>,
     subject: String,
@@ -628,10 +628,6 @@ fn validate_account_scope(
     Ok(Some(raw.to_owned()))
 }
 
-fn decode_addresses(json: &str) -> Vec<MailAddress> {
-    serde_json::from_str::<Vec<MailAddress>>(json).unwrap_or_default()
-}
-
 fn candidate_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RuleCandidateMessage> {
     let id: String = row.get(0)?;
     let message_id_header: Option<String> = row.get(3)?;
@@ -641,6 +637,8 @@ fn candidate_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RuleCandidate
     };
     let to_json: String = row.get(6)?;
     let cc_json: String = row.get(7)?;
+    let to = serde_json::from_str(&to_json);
+    let cc = serde_json::from_str(&cc_json);
     Ok(RuleCandidateMessage {
         id,
         account_id: row.get(1)?,
@@ -649,8 +647,9 @@ fn candidate_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RuleCandidate
         message_id_header,
         from_name: row.get(4)?,
         from_address: row.get(5)?,
-        to_addresses: decode_addresses(&to_json),
-        cc_addresses: decode_addresses(&cc_json),
+        addresses_valid: to.is_ok() && cc.is_ok(),
+        to_addresses: to.unwrap_or_default(),
+        cc_addresses: cc.unwrap_or_default(),
         subject: row.get(8)?,
         has_attachment: row.get(9)?,
         received_at: row.get(10)?,
@@ -1377,10 +1376,7 @@ impl Storage {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             candidates.extend(batch);
         }
-        if candidates.is_empty() {
-            return Ok(IncomingRuleEffects::default());
-        }
-        self.execute_rules_for_candidates(&candidates, &rules, true, now)
+        self.evaluate_incoming_candidates(&candidates, &rules, now)
     }
 
     /// Evaluates enabled incoming rules once per incremental newly arrived POP3 message ID.
@@ -1449,10 +1445,28 @@ impl Storage {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             candidates.extend(batch);
         }
-        if candidates.is_empty() {
-            return Ok(IncomingRuleEffects::default());
-        }
-        self.execute_rules_for_candidates(&candidates, &rules, true, now)
+        self.evaluate_incoming_candidates(&candidates, &rules, now)
+    }
+
+    fn evaluate_incoming_candidates(
+        &mut self,
+        candidates: &[RuleCandidateMessage],
+        rules: &[StoredRule],
+        now: DateTime<Utc>,
+    ) -> Result<IncomingRuleEffects, AppError> {
+        let mut effects = if candidates.is_empty() {
+            IncomingRuleEffects::default()
+        } else {
+            self.execute_rules_for_candidates(candidates, rules, true, now)?
+        };
+        effects.notifications.evaluated = Some(
+            candidates
+                .iter()
+                .filter(|msg| msg.addresses_valid)
+                .map(|msg| msg.id.clone())
+                .collect(),
+        );
+        Ok(effects)
     }
 
     fn execute_rules_for_candidates(
@@ -1511,7 +1525,7 @@ impl Storage {
                 effects.affected.changed_count = effects.affected.changed_count.saturating_add(1);
 
                 if merged.mute_notification || merged.mark_read {
-                    effects.suppress_notification_ids.insert(msg.id.clone());
+                    effects.notifications.suppressed.insert(msg.id.clone());
                 }
                 if let Some(cat) = merged.set_category {
                     category_updates.push((
@@ -1540,7 +1554,7 @@ impl Storage {
                 }
                 match merged.disposition {
                     Some(MergedDisposition::MoveToTrash) => {
-                        effects.suppress_notification_ids.insert(msg.id.clone());
+                        effects.notifications.suppressed.insert(msg.id.clone());
                         trash_ids.push(msg.id.clone());
                     }
                     Some(MergedDisposition::MoveToFolder {
@@ -1583,6 +1597,7 @@ impl Storage {
                     &tx,
                     &auto_candidates,
                     &stamp,
+                    &mut effects.notifications,
                 )?;
                 if auto_applied > 0 {
                     for m in candidates {
@@ -1595,11 +1610,11 @@ impl Storage {
 
         // Suppress OS notifications for newly arrived messages whose effective category is muted.
         if record_hits {
-            for msg in candidates {
-                if !msg.is_blocked && self.is_message_category_muted(&msg.id) {
-                    effects.suppress_notification_ids.insert(msg.id.clone());
-                }
-            }
+            let ids = candidates
+                .iter()
+                .filter(|m| !m.is_blocked)
+                .map(|m| m.id.as_str());
+            self.check_category_mutes(ids, &mut effects.notifications);
         }
 
         // Apply tags (reusing `set_email_tags` so archive_key & overlapping Gmail siblings work).
@@ -1608,16 +1623,19 @@ impl Storage {
                 continue;
             }
             for chunk in email_ids.chunks(crate::mail::MAX_TAG_BATCH) {
-                if let Ok(changed) = self.set_email_tags(
+                match self.set_email_tags(
                     &SetEmailTagsRequest {
                         email_ids: chunk.to_vec(),
                         add_tag_ids: add_tag_ids.clone(),
                         remove_tag_ids: Vec::new(),
                     },
                     true,
-                ) && changed.outcome.changed_count > 0
-                {
-                    effects.tags_changed = true;
+                ) {
+                    Ok(changed) => effects.tags_changed |= changed.outcome.changed_count > 0,
+                    Err(_) => effects
+                        .notifications
+                        .unverified
+                        .extend(chunk.iter().cloned()),
                 }
             }
         }
@@ -1635,7 +1653,12 @@ impl Storage {
         // Apply local skip-inbox archive.
         if !archive_ids.is_empty() {
             for chunk in archive_ids.chunks(500) {
-                let _ = self.change_archive_with(chunk, true, true, false);
+                if self.change_archive_with(chunk, true, true, false).is_err() {
+                    effects
+                        .notifications
+                        .unverified
+                        .extend(chunk.iter().cloned());
+                }
             }
         }
 
@@ -1646,6 +1669,11 @@ impl Storage {
                     self.schedule_move(chunk, &folder_id, MoveMode::Partial, now, Duration::zero())
                 {
                     effects.wake_accounts.insert(scheduled.account_id);
+                } else {
+                    effects
+                        .notifications
+                        .unverified
+                        .extend(chunk.iter().cloned());
                 }
             }
         }
@@ -1691,7 +1719,11 @@ impl Storage {
                         Duration::zero(),
                     ) {
                         effects.wake_accounts.extend(scheduled.account_ids);
+                    } else {
+                        effects.notifications.unverified.insert(single[0].clone());
                     }
+                } else {
+                    effects.notifications.unverified.insert(single[0].clone());
                 }
             }
         }
@@ -2055,6 +2087,118 @@ mod tests {
     }
 
     #[test]
+    fn incoming_notification_evidence_requires_fresh_rule_evaluation() {
+        let (_dir, mut service, account_id, inbox_id, _receipts_id) = test_service();
+        let source_id = service
+            .sync_identity(&account_id)
+            .unwrap()
+            .mailbox_source_id;
+        let target = SyncTarget {
+            account_id: account_id.clone(),
+            mailbox_source_id: source_id,
+            folder_id: inbox_id,
+            uid_validity: 1,
+        };
+        service
+            .storage_mut()
+            .ensure_generation(&target, "2026-09-01T00:00:00.000Z")
+            .unwrap();
+        use crate::events::{NewMailEvidence, NotificationChecks};
+        let storage = service.storage_mut();
+        storage
+            .upsert_mail_rule(&UpsertMailRuleRequest {
+                id: None,
+                name: "Mute invoices".into(),
+                enabled: true,
+                account_id: None,
+                match_mode: MailRuleMatchMode::All,
+                conditions: vec![MailRuleCondition::Recipient {
+                    op: MailRuleTextOp::Contains,
+                    values: vec!["finance@example.test".into()],
+                }],
+                actions: MailRuleActions {
+                    mute_notification: true,
+                    ..Default::default()
+                },
+                stop_processing: true,
+                keep_unresolved_folder: false,
+            })
+            .unwrap();
+        let record = |uid, to| make_record(uid, "a@example.test", to, "notice", false);
+        storage
+            .store_message_batch(&target, &[record(1, "finance@example.test")], 1)
+            .unwrap();
+        let first = storage
+            .apply_incoming_rules_to_uids(&target, &[1], Utc::now())
+            .unwrap();
+        assert_eq!(first.notifications.suppressed.len(), 1);
+        let mut copy = record(2, "finance@example.test");
+        copy.message_id_header = Some("msg-1@example.test".into());
+        storage
+            .store_message_batch(
+                &target,
+                &[
+                    copy,
+                    record(3, "other@example.test"),
+                    record(4, "finance@example.test"),
+                ],
+                4,
+            )
+            .unwrap();
+        let arrivals = storage.new_arrivals(&target, &[2, 3, 4], "").unwrap();
+        assert_eq!(arrivals.len(), 3);
+        let id = |uid| {
+            storage
+                .db
+                .query_row("SELECT id FROM messages WHERE uid = ?1", [uid], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        let (duplicate, fresh, damaged) = (id(2), id(3), id(4));
+        storage
+            .db
+            .execute(
+                "UPDATE messages SET to_addresses = 'broken' WHERE uid = 4",
+                [],
+            )
+            .unwrap();
+        let verified = |checks: &NotificationChecks, id: &str| {
+            NewMailEvidence {
+                mailbox_source_id: &target.mailbox_source_id,
+                checks,
+            }
+            .is_verified(id)
+        };
+        let empty = storage
+            .apply_incoming_rules_to_message_ids(
+                &target.account_id,
+                std::slice::from_ref(&duplicate),
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(!verified(&empty.notifications, &duplicate));
+        let mixed = storage
+            .apply_incoming_rules_to_uids(&target, &[2, 3, 4], Utc::now())
+            .unwrap();
+        assert!(mixed.notifications.suppressed.is_empty());
+        let mut merged = NotificationChecks::default();
+        merged.merge_batch(mixed.notifications, &arrivals);
+        assert!(!verified(&merged, &duplicate));
+        assert!(verified(&merged, &fresh));
+        assert!(!verified(&merged, &damaged));
+        assert_eq!(storage.list_mail_rules().unwrap()[0].hit_count, 1);
+        storage.db.execute("UPDATE mail_categories SET auto_rule_json = 'broken', enabled = 1 WHERE id = 'newsletters'", []).unwrap();
+        storage
+            .store_message_batch(&target, &[record(5, "other@example.test")], 5)
+            .unwrap();
+        let effects = storage
+            .apply_incoming_rules_to_uids(&target, &[5], Utc::now())
+            .unwrap();
+        assert!(effects.notifications.incomplete);
+    }
+
+    #[test]
     fn multi_chip_matching_and_catch_all_recipient_work() {
         let (_dir, mut service, account_id, inbox_id, _receipts_id) = test_service();
         let source_id = service
@@ -2142,7 +2286,7 @@ mod tests {
             .storage_mut()
             .apply_incoming_rules_to_uids(&target, &[1, 2, 3], Utc::now())
             .unwrap();
-        assert_eq!(effects.suppress_notification_ids.len(), 1);
+        assert_eq!(effects.notifications.suppressed.len(), 1);
         assert!(effects.tags_changed);
 
         let updated = service.storage().list_mail_rules().unwrap();
@@ -2155,7 +2299,7 @@ mod tests {
             .storage_mut()
             .apply_incoming_rules_to_uids(&target, &[1, 2, 3], Utc::now())
             .unwrap();
-        assert!(second.suppress_notification_ids.is_empty());
+        assert!(second.notifications.suppressed.is_empty());
         assert_eq!(service.storage().list_mail_rules().unwrap()[0].hit_count, 1);
     }
 
